@@ -9,8 +9,11 @@ from the metadata snapshot and prints it; cross-check against the
 live-status dashboard tile.
 
 The tool also drives the SP1 failsafe termination via the potmon pico
-(``s``/``o`` keys) and prints ``sp1_term_name`` read back from
-metadata.
+(``s``/``o`` keys) and the external noise source control line on the
+rfswitch pico (``n``/``f`` keys; y-factor bench), and prints
+``sp1_term_name`` / ``ext_ns_name`` read back from metadata. For the
+y-factor modes, RFEXTNON = switch to RFSP2 and ``n``; RFEXTNOFF =
+RFSP2 and ``f``.
 
 Run alongside ``scripts/live_status.py`` so you can see the rfswitch
 tile flip in the browser as you exercise each state.
@@ -49,6 +52,8 @@ def _print_menu():
     print("  [ c] cycle through all states (2 s dwell)")
     print("  [ s] SP1 termination SHORT (failsafe)")
     print("  [ o] SP1 termination OPEN")
+    print("  [ n] external noise source ON")
+    print("  [ f] external noise source OFF (failsafe)")
     print("  [ q] quit")
 
 
@@ -60,6 +65,11 @@ def _read_current_state(snapshot):
 def _read_sp1_term(snapshot):
     snap = snapshot.get().get("potmon")
     return snap.get("sp1_term_name") if snap else None
+
+
+def _read_ext_noise(snapshot):
+    snap = snapshot.get().get("ext_noise")
+    return snap.get("ext_ns_name") if snap else None
 
 
 def _switch(proxy, state):
@@ -116,6 +126,26 @@ def _do_set_term(pot_proxy, snapshot, term, *, settle_s=0.4):
         print(f"   metadata shows sp1_term_name={seen!r} (expected {term})")
 
 
+def _do_set_ext(proxy, snapshot, state, *, settle_s=0.4):
+    print(f"-> external noise source {state}")
+    try:
+        result = proxy.send_command("set_ext_noise", state=state)
+    except (TimeoutError, RuntimeError) as exc:
+        print(
+            f"  !! external noise {state} failed: {type(exc).__name__}: {exc}"
+        )
+        return
+    if result is None:
+        print("  !! external noise failed: rfswitch unavailable")
+        return
+    time.sleep(settle_s)
+    seen = _read_ext_noise(snapshot)
+    if seen == state:
+        print(f"   metadata confirms ext_ns_name={seen}")
+    else:
+        print(f"   metadata shows ext_ns_name={seen!r} (expected {state})")
+
+
 def _cycle(proxy, snapshot, dwell_s):
     for state in STATES:
         _do_switch(proxy, snapshot, state)
@@ -128,7 +158,8 @@ def _repl(proxy, pot_proxy, snapshot, cycle_dwell_s):
         current = _read_current_state(snapshot)
         print(
             f"Current sw_state_name: {current!r}  "
-            f"sp1_term: {_read_sp1_term(snapshot)!r}"
+            f"sp1_term: {_read_sp1_term(snapshot)!r}  "
+            f"ext_noise: {_read_ext_noise(snapshot)!r}"
         )
         try:
             choice = input("Select> ").strip().lower()
@@ -147,6 +178,12 @@ def _repl(proxy, pot_proxy, snapshot, cycle_dwell_s):
             continue
         if choice == "o":
             _do_set_term(pot_proxy, snapshot, "OPEN")
+            continue
+        if choice == "n":
+            _do_set_ext(proxy, snapshot, "ON")
+            continue
+        if choice == "f":
+            _do_set_ext(proxy, snapshot, "OFF")
             continue
         try:
             idx = int(choice)

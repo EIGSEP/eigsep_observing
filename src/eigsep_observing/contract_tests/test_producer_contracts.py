@@ -156,13 +156,14 @@ def _tempctrl_post_handler_reading(stream_name):
 
 
 def _rfswitch_post_handler_readings():
-    """Return [rfswitch, rfswitch_therm] after _rfswitch_redis_handler.
+    """Return [rfswitch, rfswitch_therm, ext_noise] after the handler.
 
     The rfswitch producer fans the three PCB thermistors out of the
     switch-state line into a separate rfswitch_therm stream (raw volts +
-    host-derived degrees C), the same two-publish shape as
-    PicoLidar -> system_current. Compose RFSwitchEmulator.get_status()
-    through the real handler and capture both publishes in order. Mirrors
+    host-derived degrees C), the same shape as PicoLidar ->
+    system_current, and the external noise source control level into an
+    ext_noise stream. Compose RFSwitchEmulator.get_status() through the
+    real handler and capture the publishes in order. Mirrors
     _lidar_post_handler_readings.
     """
     sw = PicoRFSwitch.__new__(PicoRFSwitch)
@@ -170,10 +171,11 @@ def _rfswitch_post_handler_readings():
     captured = []
     sw._base_redis_handler = lambda d: captured.append(dict(d))
     sw._rfswitch_redis_handler(RFSwitchEmulator().get_status())
-    assert len(captured) == 2, (
-        f"expected rfswitch + rfswitch_therm publishes, got {len(captured)}"
+    assert len(captured) == 3, (
+        "expected rfswitch + rfswitch_therm + ext_noise publishes, got "
+        f"{len(captured)}"
     )
-    return captured[0], captured[1]
+    return captured[0], captured[1], captured[2]
 
 
 def _lidar_post_handler_readings():
@@ -288,6 +290,7 @@ SENSOR_EMULATORS = {
     "imu_az": lambda: _imu_post_handler_reading("imu_az", 6),
     "rfswitch": lambda: _rfswitch_post_handler_readings()[0],
     "rfswitch_therm": lambda: _rfswitch_post_handler_readings()[1],
+    "ext_noise": lambda: _rfswitch_post_handler_readings()[2],
     "tempctrl_load": lambda: _tempctrl_post_handler_reading("tempctrl_load"),
     "tempctrl_lna1": lambda: _tempctrl_post_handler_reading("tempctrl_lna1"),
     "tempctrl_lna2": lambda: _tempctrl_post_handler_reading("tempctrl_lna2"),
@@ -406,6 +409,28 @@ def test_every_schema_has_conforming_emulator(sensor_name):
     )
     violations = io._validate_metadata(reading, io.SENSOR_SCHEMAS[sensor_name])
     assert violations == [], f"{sensor_name} producer drift: {violations}"
+
+
+def test_measure_s11_ant_with_ext_noise_publishes_conforming_payload():
+    """With ``use_ext_noise`` on, the ant bundle carries the optional
+    Spare-2 pair (``ext_off`` / ``ext_on``) and still conforms."""
+    cfg_path = eigsep_observing.utils.get_config_path("dummy_config.yaml")
+    with open(cfg_path) as f:
+        cfg = yaml.safe_load(f)
+    cfg["use_vna"] = True
+    cfg["use_ext_noise"] = True
+    transport = DummyTransport()
+    client = DummyPandaClient(transport, cfg=cfg)
+    try:
+        with client.vna_session():
+            client.measure_s11("ant")
+        client.transport.set_last_read_id("stream:vna", "0-0")
+        data, header, _ = VnaReader(client.transport).read(timeout=1)
+    finally:
+        client.stop()
+    assert {"ext_off", "ext_on"} <= set(data)
+    assert io._validate_vna_s11_data(data, "ant") == []
+    assert io._validate_vna_s11_header(header) == []
 
 
 @pytest.mark.parametrize("mode", sorted(io.VNA_S11_MODE_DATA_KEYS))

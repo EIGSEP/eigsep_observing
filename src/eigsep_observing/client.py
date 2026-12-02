@@ -30,24 +30,37 @@ logger = logging.getLogger(__name__)
 _MOTOR_LOOP_ERRORS = (TimeoutError, RuntimeError, MotorLimitError)
 
 # Observing modes: schedule / session keys resolved to
-# (rfswitch path, SP1 termination) pairs. To the operator a mode looks
-# like any other switch state; the two-pico coordination (rfswitch path
-# + potmon-driven failsafe termination on the SP1 long cable) is
-# resolved here. Every plain rfswitch path is a mode implying the
-# failsafe SHORT — re-asserted on each transition so the system
-# self-heals after a potmon reboot. RFSP1 is deliberately NOT a mode:
-# a schedule must say which reflection standard it means.
+# (rfswitch path, SP1 termination, external noise source) triples. To the
+# operator a mode looks like any other switch state; the coordination
+# (rfswitch path, the potmon-driven failsafe termination on the SP1 long
+# cable, and the rfswitch pico's external noise source line for Spare 2)
+# is resolved here. Every plain rfswitch path is a
+# mode implying the failsafe SHORT and the external source OFF — both
+# re-asserted on each transition so the system self-heals after a potmon
+# reboot. RFSP1 is deliberately NOT a mode: a schedule must say which
+# reflection standard it means. RFEXTNON / RFEXTNOFF put the LNA on
+# Spare 2 with the external noise source on / off (y-factor bench); they
+# need ``use_ext_noise: true`` in the config (see EXT_NS_MODES).
 SP1_TERM_SHORT = "SHORT"
 SP1_TERM_OPEN = "OPEN"
+EXT_NS_OFF = "OFF"
+EXT_NS_ON = "ON"
 OBS_MODES = {
     **{
-        path: (path, SP1_TERM_SHORT)
+        path: (path, SP1_TERM_SHORT, EXT_NS_OFF)
         for path in PicoRFSwitch.PATHS
         if path != "RFSP1"
     },
-    "RFSP1_SHORT": ("RFSP1", SP1_TERM_SHORT),
-    "RFSP1_OPEN": ("RFSP1", SP1_TERM_OPEN),
+    "RFSP1_SHORT": ("RFSP1", SP1_TERM_SHORT, EXT_NS_OFF),
+    "RFSP1_OPEN": ("RFSP1", SP1_TERM_OPEN, EXT_NS_OFF),
+    "RFEXTNON": ("RFSP2", SP1_TERM_SHORT, EXT_NS_ON),
+    "RFEXTNOFF": ("RFSP2", SP1_TERM_SHORT, EXT_NS_OFF),
 }
+# Modes that exist only with the external noise source control line
+# enabled (``use_ext_noise: true``). With it disabled the line is never
+# commanded — a deployment without the line (or with an older potmon
+# firmware/picohost) is unaffected — and these modes are rejected.
+EXT_NS_MODES = frozenset({"RFEXTNON", "RFEXTNOFF"})
 
 
 class PandaClient:
@@ -152,6 +165,19 @@ class PandaClient:
             self._error_with_status(
                 "Boot-time SP1 SHORT initialization failed; termination "
                 "state unknown (hardware failsafe is SHORT)."
+            )
+
+        # External noise source control line (y-factor bench, rfswitch
+        # pico), opt-in. Boot-time invariant when enabled: the source
+        # wakes up OFF, the failsafe level a freshly-booted rfswitch pico
+        # drives.
+        self._ext_noise_enabled = bool(self.cfg.get("use_ext_noise", False))
+        if self._ext_noise_enabled and not self._safe_set_ext_noise(
+            EXT_NS_OFF
+        ):
+            self._error_with_status(
+                "Boot-time external noise source OFF initialization "
+                "failed; source state unknown (hardware failsafe is OFF)."
             )
 
         # VNA is lazy: cmtvna.service busy-loops the CPU, so it runs
@@ -327,17 +353,86 @@ class PandaClient:
             return False
         return True
 
+    def _set_ext_noise(self, state):
+        """Drive the external noise source control line; raise on failure.
+
+        Same raising contract as :meth:`_set_sp1_term`.
+
+        Raises
+        ------
+        ValueError
+            Unknown state name.
+        RuntimeError
+            Firmware/manager error, or rfswitch not registered with
+            PicoManager (``None`` from the proxy).
+        TimeoutError
+            Proxy timeout waiting for the firmware response.
+        """
+        if state not in (EXT_NS_OFF, EXT_NS_ON):
+            raise ValueError(
+                f"Invalid external noise state {state!r}; valid: "
+                f"{[EXT_NS_OFF, EXT_NS_ON]}"
+            )
+        result = self.sw_proxy.send_command("set_ext_noise", state=state)
+        if result is None:
+            raise RuntimeError(
+                f"External noise source to {state} failed: rfswitch device "
+                f"not registered with PicoManager."
+            )
+
+    def _safe_set_ext_noise(self, state):
+        """Bool-returning wrapper around :meth:`_set_ext_noise` for loops.
+
+        Mirrors :meth:`_safe_set_sp1_term`: never raises, warns on
+        failure. The rfswitch pico's ``ext_noise`` stream records the true
+        pin level (``ext_ns_name``), so files cannot lie about the source
+        state.
+        """
+        try:
+            self._set_ext_noise(state)
+        except (ValueError, RuntimeError, TimeoutError) as exc:
+            self.logger.warning(
+                f"External noise source to {state} failed: "
+                f"{type(exc).__name__}: {exc}"
+            )
+            return False
+        return True
+
+    def _valid_modes(self):
+        """Observing modes usable with this config (see EXT_NS_MODES)."""
+        if self._ext_noise_enabled:
+            return set(OBS_MODES)
+        return set(OBS_MODES) - EXT_NS_MODES
+
     def _apply_obs_mode(self, mode):
-        """Drive rfswitch path + SP1 termination for one observing mode.
+        """Drive rfswitch path + potmon control lines for one mode.
 
         The observing-loop counterpart of :meth:`_safe_switch`: never
-        raises, returns ``True`` only if both commands succeeded.
-        ``mode`` must be a key of :data:`OBS_MODES` (callers validate).
+        raises, returns ``True`` only if every command succeeded. The
+        external noise source line is driven only when
+        ``use_ext_noise`` is enabled. ``mode`` must be one of
+        :meth:`_valid_modes` (callers validate).
         """
-        path, term = OBS_MODES[mode]
+        path, term, ext = OBS_MODES[mode]
         path_ok = self._safe_switch(path)
         term_ok = self._safe_set_sp1_term(term)
-        return path_ok and term_ok
+        ext_ok = True
+        if self._ext_noise_enabled:
+            ext_ok = self._safe_set_ext_noise(ext)
+        return path_ok and term_ok and ext_ok
+
+    def _read_ext_noise_from_redis(self):
+        """Return the external noise source state last published.
+
+        Reads ``ext_ns_name`` (``"OFF"``/``"ON"``) from the rfswitch
+        pico's ``ext_noise`` metadata snapshot; ``None`` if it hasn't
+        published.
+        """
+        try:
+            snap = self.metadata_snapshot.get("ext_noise")
+        except KeyError:
+            return None
+        return snap.get("ext_ns_name")
 
     def _read_sp1_term_from_redis(self):
         """Return the SP1 termination name potmon last published.
@@ -422,14 +517,16 @@ class PandaClient:
         with self.coord.switch_section():
             prev_mode = self._read_switch_mode_from_redis()
             prev_term = self._read_sp1_term_from_redis()
+            prev_ext = self._read_ext_noise_from_redis()
             switched = False
+            valid_modes = self._valid_modes()
 
             def sw(mode):
                 nonlocal switched
-                if mode not in OBS_MODES:
+                if mode not in valid_modes:
                     self.logger.warning(
                         f"Invalid switch mode {mode}; valid modes are "
-                        f"{sorted(OBS_MODES)}"
+                        f"{sorted(valid_modes)}"
                     )
                     return False
                 # Commands are issued from here on: even a partial
@@ -472,6 +569,22 @@ class PandaClient:
                             f"switch_session: failed to restore SP1 "
                             f"termination to {restore_term}"
                         )
+                    # External noise source: same rule as the
+                    # termination — unknown entry state restores the
+                    # failsafe OFF; never leave the source on silently.
+                    if self._ext_noise_enabled:
+                        restore_ext = prev_ext
+                        if restore_ext not in (EXT_NS_OFF, EXT_NS_ON):
+                            self.logger.warning(
+                                "switch_session: entry external noise "
+                                "state unknown; restoring failsafe OFF."
+                            )
+                            restore_ext = EXT_NS_OFF
+                        if not self._safe_set_ext_noise(restore_ext):
+                            self.logger.warning(
+                                "switch_session: failed to restore "
+                                f"external noise source to {restore_ext}"
+                            )
 
     def _send_heartbeat(self, ex=60):
         """
@@ -748,11 +861,19 @@ class PandaClient:
                 "switching commands."
             )
             return
-        elif any(k not in OBS_MODES for k in schedule):
+        elif any(k not in self._valid_modes() for k in schedule):
+            ext = sorted(set(schedule) & EXT_NS_MODES)
+            if ext and not self._ext_noise_enabled:
+                self._warn_with_status(
+                    f"Schedule uses {ext}, which need the external noise "
+                    "source control line: set use_ext_noise: true. "
+                    "Cannot execute switching commands."
+                )
+                return
             self.logger.warning(
                 "Invalid switch keys found in schedule. Cannot execute "
                 "switching commands. Schedule keys must be in: "
-                f"{sorted(OBS_MODES)}."
+                f"{sorted(self._valid_modes())}."
             )
             return
         # Validate wait_time values and drop zero-wait modes into a
@@ -847,6 +968,9 @@ class PandaClient:
             vna_writer=self.vna_writer,
             metadata_snapshot=self.metadata_snapshot,
             sp1_term_fn=self._set_sp1_term,
+            ext_noise_fn=(
+                self._set_ext_noise if self._ext_noise_enabled else None
+            ),
             on_contract_violation=self._warn_with_status,
             logger=self.logger,
         )
@@ -941,7 +1065,7 @@ class PandaClient:
         for mode, wait_time in schedule.items():
             if mode == "RFANT":
                 continue
-            if mode not in OBS_MODES:
+            if mode not in self._valid_modes():
                 self._warn_with_status(
                     f"Calibration: invalid switch mode {mode!r}; skipping."
                 )

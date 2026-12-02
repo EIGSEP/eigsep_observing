@@ -204,6 +204,91 @@ def test_measure_s11_ant_logs_warning_if_short_restore_fails(
     )
 
 
+def test_measure_s11_ant_sweeps_ext_noise_off_then_on(transport, dummy_cfg):
+    """With ext_noise_fn, ant mode adds VNASP2 with the external source
+    OFF then ON, and restores OFF afterwards."""
+    vna = _make_vna(dummy_cfg)
+    writer, snap = _make_sinks(transport)
+    ext_calls = []
+
+    with patch("eigsep_observing.vna.EXT_NOISE_SETTLE_S", 0):
+        s11, _, _ = measure_s11(
+            vna,
+            "ant",
+            cfg=dummy_cfg,
+            transport=transport,
+            vna_writer=writer,
+            metadata_snapshot=snap,
+            sp1_term_fn=lambda term: None,
+            ext_noise_fn=ext_calls.append,
+        )
+    assert "ext_off" in s11 and "ext_on" in s11
+    assert ext_calls == ["OFF", "ON", "OFF"]
+
+
+def test_measure_s11_ant_without_ext_noise_fn_skips_sp2(transport, dummy_cfg):
+    vna = _make_vna(dummy_cfg)
+    writer, snap = _make_sinks(transport)
+    s11, _, _ = measure_s11(
+        vna,
+        "ant",
+        cfg=dummy_cfg,
+        transport=transport,
+        vna_writer=writer,
+        metadata_snapshot=snap,
+        sp1_term_fn=lambda term: None,
+    )
+    assert "ext_off" not in s11 and "ext_on" not in s11
+
+
+def test_measure_s11_ant_restores_ext_off_on_sweep_error(transport, dummy_cfg):
+    vna = _make_vna(dummy_cfg)
+    writer, snap = _make_sinks(transport)
+    ext_calls = []
+    original_measure_dut = vna.measure_dut
+
+    def boom(state):
+        if state == "VNASP2":
+            raise RuntimeError("VNASP2 sweep boom")
+        return original_measure_dut(state)
+
+    with patch.object(vna, "measure_dut", side_effect=boom):
+        with pytest.raises(RuntimeError, match="VNASP2 sweep boom"):
+            measure_s11(
+                vna,
+                "ant",
+                cfg=dummy_cfg,
+                transport=transport,
+                vna_writer=writer,
+                metadata_snapshot=snap,
+                sp1_term_fn=lambda term: None,
+                ext_noise_fn=ext_calls.append,
+            )
+    assert ext_calls == ["OFF", "OFF"]
+
+
+def test_vna_contract_ext_pair_is_optional_but_complete():
+    """ext_off / ext_on are allowed only together, and never on rec."""
+    from eigsep_observing.io import (
+        VNA_S11_CAL_KEYS,
+        VNA_S11_MODE_DATA_KEYS,
+        _validate_vna_s11_data,
+    )
+
+    arr = np.zeros(4, dtype=complex)
+    base = {k: arr for k in VNA_S11_MODE_DATA_KEYS["ant"] | VNA_S11_CAL_KEYS}
+    assert _validate_vna_s11_data(base, "ant") == []
+    both = {**base, "ext_off": arr, "ext_on": arr}
+    assert _validate_vna_s11_data(both, "ant") == []
+    half = _validate_vna_s11_data({**base, "ext_on": arr}, "ant")
+    assert any("incomplete optional key group" in v for v in half)
+    rec = {k: arr for k in VNA_S11_MODE_DATA_KEYS["rec"] | VNA_S11_CAL_KEYS}
+    assert any(
+        "extra keys" in v
+        for v in _validate_vna_s11_data({**rec, "ext_on": arr}, "rec")
+    )
+
+
 def test_measure_s11_helper_rec_publishes_bundle(transport, dummy_cfg):
     vna = _make_vna(dummy_cfg)
     writer, snap = _make_sinks(transport)

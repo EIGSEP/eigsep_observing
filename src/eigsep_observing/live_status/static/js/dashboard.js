@@ -1134,6 +1134,10 @@ function renderRfswitch(rf, metaEntry, thermEntry) {
   if (rf.sp1_term) {
     stateText += ` · SP1 term: ${rf.sp1_term}`;
   }
+  // External noise source control line (y-factor bench), same rule.
+  if (rf.ext_noise) {
+    stateText += ` · ext noise: ${rf.ext_noise}`;
+  }
 
   const row1 = document.createElement("div");
   row1.className = "metadata-row";

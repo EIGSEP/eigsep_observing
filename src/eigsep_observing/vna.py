@@ -26,6 +26,10 @@ from .vna_calibration import calibrate_s11
 
 logger = logging.getLogger(__name__)
 
+# Pause after switching the external noise source ON before its
+# reflection sweep, so the sweep sees the settled ON-state impedance.
+EXT_NOISE_SETTLE_S = 0.5
+
 
 class VnaWriter(SingleStreamWriter):
     """
@@ -335,6 +339,7 @@ def measure_s11(
     vna_writer,
     metadata_snapshot,
     sp1_term_fn=None,
+    ext_noise_fn=None,
     on_contract_violation=None,
     logger=logger,
 ):
@@ -375,6 +380,15 @@ def measure_s11(
         ``mode="ant"`` (raises ``RuntimeError`` if ``None``); ignored
         for ``mode="rec"``. Production callers pass
         ``PandaClient._set_sp1_term``.
+    ext_noise_fn : callable, optional
+        ``f(state: str) -> None``. Drives the external noise source
+        control line between ``"OFF"`` and ``"ON"``; raises on failure,
+        same contract as ``sp1_term_fn``. When given (ant mode only),
+        the bundle adds the Spare-2 port (path VNASP2, where the external
+        source sits) measured with the source OFF (``ext_off``) then ON
+        (``ext_on``), and the source is restored OFF afterwards.
+        Production callers pass ``PandaClient._set_ext_noise`` when
+        ``use_ext_noise`` is enabled; ``None`` skips the sweeps.
     on_contract_violation : callable, optional
         ``f(msg: str) -> None``. Called once per contract violation
         with a formatted message. Defaults to ``logger.warning``.
@@ -389,7 +403,8 @@ def measure_s11(
     -------
     s11 : dict[str, np.ndarray]
         Bundle published to Redis (raw DUT traces — ``ant``/``load``/
-        ``noise``/``amb``/``sp1_short``/``sp1_open`` in ant mode,
+        ``noise``/``amb``/``sp1_short``/``sp1_open`` in ant mode, plus
+        ``ext_off``/``ext_on`` when ``ext_noise_fn`` is given,
         ``rec`` in rec mode — plus ``cal:VNAO`` / ``cal:VNAS`` /
         ``cal:VNAL`` standards).
     header : dict
@@ -458,6 +473,25 @@ def measure_s11(
                     f"Failed to restore SP1 termination to SHORT: "
                     f"{type(exc).__name__}: {exc}"
                 )
+        if ext_noise_fn is not None:
+            try:
+                logger.info("Measuring Spare-2 S11, external noise OFF")
+                ext_noise_fn("OFF")
+                s11["ext_off"] = vna.measure_dut("VNASP2")
+                logger.info("Measuring Spare-2 S11, external noise ON")
+                ext_noise_fn("ON")
+                time.sleep(EXT_NOISE_SETTLE_S)
+                # Same rfswitch path — only the source state moved.
+                s11["ext_on"] = vna.measure_S11()
+            finally:
+                # Best-effort failsafe restore, as for SP1 above.
+                try:
+                    ext_noise_fn("OFF")
+                except Exception as exc:
+                    logger.warning(
+                        f"Failed to restore external noise source to OFF: "
+                        f"{type(exc).__name__}: {exc}"
+                    )
     else:  # mode is rec
         logger.info("Measuring receiver S11")
         s11 = vna.measure_rec()

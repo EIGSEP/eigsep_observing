@@ -3214,16 +3214,21 @@ def _wait_potmon_term(client, name, timeout=5.0):
 
 
 def test_obs_modes_cover_paths_and_sp1_pair():
-    from eigsep_observing.client import OBS_MODES
+    from eigsep_observing.client import EXT_NS_MODES, OBS_MODES
 
-    # Every non-RFSP1 rfswitch path is a mode implying failsafe SHORT.
+    # Every non-RFSP1 rfswitch path is a mode implying failsafe SHORT
+    # and the external noise source OFF.
     for path in PicoRFSwitch.PATHS:
         if path == "RFSP1":
             assert path not in OBS_MODES
         else:
-            assert OBS_MODES[path] == (path, "SHORT")
-    assert OBS_MODES["RFSP1_SHORT"] == ("RFSP1", "SHORT")
-    assert OBS_MODES["RFSP1_OPEN"] == ("RFSP1", "OPEN")
+            assert OBS_MODES[path] == (path, "SHORT", "OFF")
+    assert OBS_MODES["RFSP1_SHORT"] == ("RFSP1", "SHORT", "OFF")
+    assert OBS_MODES["RFSP1_OPEN"] == ("RFSP1", "OPEN", "OFF")
+    # Y-factor modes: LNA on Spare 2 with the external source on / off.
+    assert OBS_MODES["RFEXTNON"] == ("RFSP2", "SHORT", "ON")
+    assert OBS_MODES["RFEXTNOFF"] == ("RFSP2", "SHORT", "OFF")
+    assert EXT_NS_MODES == {"RFEXTNON", "RFEXTNOFF"}
 
 
 def test_boot_asserts_short_termination(client, dummy_cfg):
@@ -3359,3 +3364,93 @@ def test_safe_set_sp1_term_returns_true_on_success(client):
     round-trips and the pin state lands on the potmon stream."""
     assert client._safe_set_sp1_term("OPEN") is True
     assert _wait_potmon_term(client, "OPEN")
+
+
+# --- external noise source control line (y-factor bench) -------------
+
+
+def _wait_potmon_ext(client, name, timeout=5.0):
+    """Poll the metadata snapshot until potmon publishes ext ``name``."""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if client._read_ext_noise_from_redis() == name:
+            return True
+        time.sleep(0.05)
+    return False
+
+
+@pytest.fixture
+def ext_client(transport, dummy_cfg):
+    """A client with the external noise source line enabled."""
+    c = DummyPandaClient(transport, cfg={**dummy_cfg, "use_ext_noise": True})
+    yield c
+    c.stop()
+
+
+def test_ext_modes_drive_path_and_line(ext_client):
+    assert ext_client._apply_obs_mode("RFEXTNON")
+    _wait_for_published_mode(ext_client, "RFSP2")
+    assert _wait_potmon_ext(ext_client, "ON")
+    assert ext_client._apply_obs_mode("RFEXTNOFF")
+    _wait_for_published_mode(ext_client, "RFSP2")
+    assert _wait_potmon_ext(ext_client, "OFF")
+
+
+def test_other_modes_reassert_ext_off(ext_client):
+    assert ext_client._apply_obs_mode("RFEXTNON")
+    assert _wait_potmon_ext(ext_client, "ON")
+    assert ext_client._apply_obs_mode("RFNON")
+    assert _wait_potmon_ext(ext_client, "OFF")
+
+
+def test_boot_asserts_ext_off(ext_client, dummy_cfg):
+    """A second client against the same running potmon turns the
+    source OFF at boot (see test_boot_asserts_short_termination for why
+    a fresh DummyPandaClient would make this vacuous)."""
+    assert ext_client._apply_obs_mode("RFEXTNON")
+    assert _wait_potmon_ext(ext_client, "ON")
+    second = PandaClient(
+        ext_client.transport, cfg={**dummy_cfg, "use_ext_noise": True}
+    )
+    try:
+        assert _wait_potmon_ext(second, "OFF")
+    finally:
+        second.stop()
+
+
+def test_switch_session_restores_ext(ext_client):
+    ext_client._apply_obs_mode("RFANT")
+    assert _wait_potmon_ext(ext_client, "OFF")
+    with ext_client.switch_session() as sw:
+        assert sw("RFEXTNON")
+        assert _wait_potmon_ext(ext_client, "ON")
+    assert _wait_potmon_ext(ext_client, "OFF")
+
+
+def test_ext_modes_rejected_without_flag(client):
+    """use_ext_noise off (the default): the y-factor modes are not
+    valid, and the line is never commanded."""
+    with client.switch_session() as sw:
+        assert not sw("RFEXTNON")
+    with patch.object(client, "_safe_set_ext_noise") as ext:
+        assert client._apply_obs_mode("RFANT")
+        assert client._apply_obs_mode("RFSP2")
+    ext.assert_not_called()
+
+
+def test_switch_loop_refuses_ext_schedule_without_flag(
+    transport, dummy_cfg, caplog
+):
+    cfg = {**dummy_cfg, "switch_schedule": {"RFNON": 1, "RFEXTNON": 1}}
+    c = DummyPandaClient(transport, cfg=cfg)
+    try:
+        with caplog.at_level(logging.WARNING):
+            c.switch_loop()  # returns immediately on the invalid schedule
+        assert "use_ext_noise: true" in caplog.text
+    finally:
+        c.stop()
+
+
+def test_set_ext_noise_raises_on_invalid_name(ext_client):
+    with pytest.raises(ValueError, match="Invalid external noise"):
+        ext_client._set_ext_noise("on")

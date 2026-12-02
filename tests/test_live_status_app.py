@@ -959,6 +959,7 @@ def test_rfswitch_payload_sp1_term_none_when_potmon_absent(client):
     default."""
     data = client.get("/api/rfswitch").get_json()["data"]
     assert data["sp1_term"] is None
+    assert data["ext_noise"] is None
 
 
 def test_api_rfswitch_carries_sp1_term(agg_primed):
@@ -992,6 +993,28 @@ def test_api_rfswitch_carries_sp1_term(agg_primed):
     app.config.update(TESTING=True)
     data = app.test_client().get("/api/rfswitch").get_json()["data"]
     assert data["sp1_term"] == "SHORT"
+
+
+def test_api_rfswitch_carries_ext_noise(agg_primed):
+    """The external noise source state (rfswitch pico, ext_noise stream)
+    surfaces on /api/rfswitch as its name string."""
+    agg = agg_primed
+    MetadataWriter(agg.transport_panda).add(
+        "ext_noise",
+        {
+            "sensor_name": "ext_noise",
+            "status": "update",
+            "ext_ns": 1,
+            "ext_ns_name": "ON",
+        },
+    )
+    _rewind(agg.transport_panda, ["stream:ext_noise"])
+    agg._panda_tick()
+
+    app = create_app(agg)
+    app.config.update(TESTING=True)
+    data = app.test_client().get("/api/rfswitch").get_json()["data"]
+    assert data["ext_noise"] == "ON"
 
 
 def test_config_route_surfaces_redis_schedule_and_upload_time(client):

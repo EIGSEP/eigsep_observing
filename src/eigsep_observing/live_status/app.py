@@ -609,6 +609,9 @@ def _rfswitch_payload(state: StateSnapshot) -> dict:
     ``sp1_term`` is the SP1 failsafe termination name ("SHORT" /
     "OPEN") read from the potmon metadata stream (the pico that owns
     the pin) — ``None`` when potmon hasn't published yet.
+    ``ext_noise`` is the external noise source control state ("OFF" /
+    "ON", y-factor bench) from the rfswitch pico's ``ext_noise`` stream,
+    with the same ``None`` convention.
     """
     latest = state.metadata_latest.get("rfswitch") or {}
     name = latest.get("sw_state_name")
@@ -636,6 +639,8 @@ def _rfswitch_payload(state: StateSnapshot) -> dict:
     # owns the pin). None when potmon hasn't published.
     pot = state.metadata_latest.get("potmon") or {}
     sp1_term = pot.get("sp1_term_name") if isinstance(pot, dict) else None
+    ext = state.metadata_latest.get("ext_noise") or {}
+    ext_noise = ext.get("ext_ns_name") if isinstance(ext, dict) else None
 
     return {
         "state": name,
@@ -644,6 +649,7 @@ def _rfswitch_payload(state: StateSnapshot) -> dict:
         "next_expected_change_s": next_expected_change_s,
         "on_schedule": on_schedule,
         "sp1_term": sp1_term,
+        "ext_noise": ext_noise,
     }
 
 

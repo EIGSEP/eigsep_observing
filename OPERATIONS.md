@@ -447,6 +447,37 @@ Escape hatches, cheapest first:
   pre-feature system exactly; the failsafe cap keeps the cable
   terminated throughout. Nothing in this feature is a one-way door.
 
+## External noise source (y-factor bench)
+
+For the y-factor test (`config/obs_config_yfactor.yaml`) an external noise
+source sits on the RF switch's Spare 2 port, and its control input is driven
+by the **rfswitch pico's GPIO 16** (3.3 V logic; LOW = source OFF, the boot
+and failsafe level; HIGH = ON). Needs the `y-factor` branches of
+pico-firmware (firmware + picohost) and eigsep_observing.
+
+- **Observing modes:** `RFEXTNON` = path `RFSP2` + source ON, `RFEXTNOFF` =
+  path `RFSP2` + source OFF, next to the on-board diode's `RFNON` /
+  `RFNOFF`. Every other mode re-asserts the source OFF on each transition,
+  and `eigsep-panda` turns it OFF at startup.
+- **Opt-in:** the line is only commanded with `use_ext_noise: true` in the
+  observing config. Without it the two modes are rejected (the switch loop
+  refuses the schedule with a status warning) and nothing is sent, so a
+  deployment without the line, or with an older picohost/firmware, is
+  unaffected.
+- **Recorded:** the pin level rides its own `ext_noise` metadata stream
+  (`ext_ns`, `ext_ns_name`), one value per integration in the corr files; a
+  mid-integration flip reads `"UNKNOWN"`. The dashboard's RF switch tile
+  shows it as "ext noise: ON/OFF".
+- **By hand:** `scripts/rfswitch_manual.py`, keys `n` (ON) / `f` (OFF);
+  pick `RFSP2` for the path.
+- **Hardware:** if the source needs more than 3.3 V on its control input
+  (many need +28 V), drive it through a transistor stage; power the source
+  with or before the rfswitch pico (pico-firmware README "Power Order").
+- **Reflection:** with `use_ext_noise` on, every VNA ant bundle adds the
+  Spare 2 port (`VNASP2`) measured with the source OFF (`ext_off`) and ON
+  (`ext_on`, after a 0.5 s settle), then turns the source OFF again. The
+  two keys are an optional pair in the VNA contract (both or neither).
+
 ## Orientation calibration recipe
 
 Azimuth is pot-referenced (`potmon`); elevation is IMU-referenced

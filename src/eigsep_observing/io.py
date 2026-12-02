@@ -991,6 +991,19 @@ SENSOR_SCHEMAS = {
         "temp_therm1": float,
         "temp_therm2": float,
     },
+    # `ext_noise`: the external noise source control line on the rfswitch
+    # pico (GPIO 16; y-factor bench), fanned out of the switch-state line
+    # by PicoRFSwitch._rfswitch_redis_handler like rfswitch_therm. Raw pin
+    # level (0 = OFF, the failsafe; 1 = ON) plus the host-derived name.
+    # The str field is the consumer surface: its first-if-unanimous-else-
+    # "UNKNOWN" reduction flags a mid-integration flip, like the rfswitch
+    # state string. Not invariant: the y-factor cycle toggles it.
+    "ext_noise": {
+        "sensor_name": str,
+        "status": str,
+        "ext_ns": int,
+        "ext_ns_name": str,
+    },
     "lidar": {
         "sensor_name": str,
         "status": str,
@@ -1198,6 +1211,16 @@ VNA_S11_MODE_DATA_KEYS = {
     "rec": frozenset({"rec"}),
 }
 
+# Optional DUT keys, allowed only as a complete group: present when the
+# producer was run with the external noise source line enabled
+# (``use_ext_noise``, y-factor bench) — the Spare-2 port (path VNASP2,
+# where the external noise source sits) measured with the source OFF
+# (``ext_off``) and ON (``ext_on``). Absent otherwise.
+VNA_S11_MODE_OPTIONAL_KEYS = {
+    "ant": frozenset({"ext_off", "ext_on"}),
+    "rec": frozenset(),
+}
+
 
 def _validate_vna_s11_header(header):
     """
@@ -1293,14 +1316,21 @@ def _validate_vna_s11_data(data, mode):
         )
         return violations
     expected_dut = VNA_S11_MODE_DATA_KEYS[mode]
+    optional = VNA_S11_MODE_OPTIONAL_KEYS.get(mode, frozenset())
     required = expected_dut | VNA_S11_CAL_KEYS
+    present_optional = optional & set(data)
     missing = required - set(data)
-    extra = set(data) - required
+    extra = set(data) - required - optional
     if missing:
         violations.append(f"missing keys: {sorted(missing)}")
     if extra:
         violations.append(f"extra keys: {sorted(extra)}")
-    for key in required & set(data):
+    if present_optional and present_optional != optional:
+        violations.append(
+            f"incomplete optional key group: has "
+            f"{sorted(present_optional)}, expected all of {sorted(optional)}"
+        )
+    for key in (required | present_optional) & set(data):
         arr = data[key]
         if not isinstance(arr, np.ndarray):
             violations.append(

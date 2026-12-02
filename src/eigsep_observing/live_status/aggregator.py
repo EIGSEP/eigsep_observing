@@ -117,6 +117,7 @@ _PANDA_STREAM_PRODUCER = {
     "potmon": "potmon",
     "rfswitch": "rfswitch",
     "rfswitch_therm": "rfswitch",
+    "ext_noise": "rfswitch",
     "lidar": "lidar",
     "system_current": "lidar",
     "motor": "motor",
