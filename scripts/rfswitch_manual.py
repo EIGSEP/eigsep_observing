@@ -97,8 +97,17 @@ def _print_menu():
 
 
 def _read(snapshot, stream, field):
-    snap = snapshot.get().get(stream)
-    return snap.get(field) if snap else None
+    """One field of one metadata entry, or None if it hasn't published.
+
+    Reads only ``stream``'s entry (not the whole hash), so the snapshot
+    reader's staleness warning fires only for the entries this tool
+    uses, not for every stale key left in Redis by other picos.
+    """
+    try:
+        snap = snapshot.get(stream)
+    except KeyError:
+        return None
+    return snap.get(field) if isinstance(snap, dict) else None
 
 
 def _read_current_state(snapshot):
