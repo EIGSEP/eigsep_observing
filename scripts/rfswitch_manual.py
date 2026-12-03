@@ -1,19 +1,32 @@
 """Interactive RF switch bring-up tool.
 
-Pick a switch state from a numbered menu (or ``c`` to cycle through
-them all with a pause between each). Every command goes through
-PicoManager via :class:`picohost.proxy.PicoProxy`, the same path the
-observing loops use — so a switch that works here will work in
-production. After each switch, the script reads ``sw_state_name`` back
-from the metadata snapshot and prints it; cross-check against the
-live-status dashboard tile.
+Pick an entry from a numbered menu. The menu has two parts:
 
-The tool also drives the SP1 failsafe termination via the potmon pico
-(``s``/``o`` keys) and the external noise source control line on the
-rfswitch pico (``n``/``f`` keys; y-factor bench), and prints
-``sp1_term_name`` / ``ext_ns_name`` read back from metadata. For the
-y-factor modes, RFEXTNON = switch to RFSP2 and ``n``; RFEXTNOFF =
-RFSP2 and ``f``.
+* **Switch paths** — every raw rfswitch path (``RFANT``, ``VNAO``, ...,
+  ``RFSP2``). Selecting one moves only the switch; the two auxiliary
+  control lines are left where they are.
+* **Observing modes** — the composite modes the observer schedules,
+  resolved through :data:`eigsep_observing.client.OBS_MODES` so this
+  tool drives exactly what ``eigsep-panda`` would: the switch path plus
+  the SP1 failsafe termination (potmon pico) and the external noise
+  source control line (rfswitch pico):
+
+  - ``RFSP1_SHORT`` / ``RFSP1_OPEN``: Spare 1 cable shorted / open;
+  - ``RFEXTNON`` / ``RFEXTNOFF``: Spare 2 with the external noise
+    source on / off (y-factor bench).
+
+Single keys also drive each control line on its own: ``s`` / ``o`` for
+the SP1 termination, ``n`` / ``f`` for the external noise source, and
+``c`` cycles through every raw path with a pause between each.
+
+Every command goes through PicoManager via
+:class:`picohost.proxy.PicoProxy`, the same path the observing loops
+use — so a switch that works here will work in production. After each
+command the tool reads the result back from the metadata snapshot
+(``sw_state_name``, ``sp1_term_name``, ``ext_ns_name``) and prints it;
+cross-check against the live-status dashboard tile. The potmon pico and
+the external noise line are soft dependencies: if either is missing,
+its commands report the failure and the rest of the tool keeps working.
 
 Run alongside ``scripts/live_status.py`` so you can see the rfswitch
 tile flip in the browser as you exercise each state.
@@ -33,23 +46,49 @@ from eigsep_observing._scripts_util import (
     build_transport,
     require_pico,
 )
+from eigsep_observing.client import OBS_MODES
 from eigsep_observing.utils import configure_eig_logger
 
 
 configure_eig_logger(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
-# Canonical state list — sourced from the firmware-side class so a
-# new state added in firmware shows up here without a code change.
-STATES = list(PicoRFSwitch.PATHS)
+# Raw switch paths — sourced from the firmware-side class so a new
+# path added in firmware shows up here without a code change.
+PATHS = list(PicoRFSwitch.PATHS)
+
+# Composite observing modes offered in the menu (path + control lines),
+# resolved through the observer's own mode table.
+COMPOSITE_MODES = ["RFSP1_SHORT", "RFSP1_OPEN", "RFEXTNON", "RFEXTNOFF"]
+_MODE_NOTES = {
+    "RFSP1_SHORT": "Spare 1 cable, SHORT",
+    "RFSP1_OPEN": "Spare 1 cable, OPEN",
+    "RFEXTNON": "Spare 2, external noise source ON",
+    "RFEXTNOFF": "Spare 2, external noise source OFF",
+}
+
+# Menu entries in display order: (kind, name). Index = menu number.
+ENTRIES = [("path", p) for p in PATHS] + [
+    ("mode", m) for m in COMPOSITE_MODES
+]
 
 
 def _print_menu():
     print()
-    print("=== RF switch states ===")
-    for i, state in enumerate(STATES):
-        print(f"  [{i:>2}] {state}")
-    print("  [ c] cycle through all states (2 s dwell)")
+    print("=== Switch paths (switch only) ===")
+    for i, (kind, name) in enumerate(ENTRIES):
+        if kind == "path":
+            print(f"  [{i:>2}] {name}")
+    print("=== Observing modes (path + control lines) ===")
+    for i, (kind, name) in enumerate(ENTRIES):
+        if kind == "mode":
+            path, term, ext = OBS_MODES[name]
+            print(
+                f"  [{i:>2}] {name:<11} {_MODE_NOTES[name]}"
+                f"  ({path}, SP1 {term}, ext {ext})"
+            )
+    print("=== Single controls ===")
+    print("  [ c] cycle through all switch paths")
     print("  [ s] SP1 termination SHORT (failsafe)")
     print("  [ o] SP1 termination OPEN")
     print("  [ n] external noise source ON")
@@ -57,97 +96,97 @@ def _print_menu():
     print("  [ q] quit")
 
 
+def _read(snapshot, stream, field):
+    snap = snapshot.get().get(stream)
+    return snap.get(field) if snap else None
+
+
 def _read_current_state(snapshot):
-    snap = snapshot.get().get("rfswitch")
-    return snap.get("sw_state_name") if snap else None
+    return _read(snapshot, "rfswitch", "sw_state_name")
 
 
 def _read_sp1_term(snapshot):
-    snap = snapshot.get().get("potmon")
-    return snap.get("sp1_term_name") if snap else None
+    return _read(snapshot, "potmon", "sp1_term_name")
 
 
 def _read_ext_noise(snapshot):
-    snap = snapshot.get().get("ext_noise")
-    return snap.get("ext_ns_name") if snap else None
+    return _read(snapshot, "ext_noise", "ext_ns_name")
 
 
-def _switch(proxy, state):
-    """Issue the switch command and return True on success.
+def _send(proxy, what, action, **kwargs):
+    """Send one command; print a one-line reason and return False on
+    failure.
 
     ``send_command`` returns ``None`` when the pico's heartbeat is
     missing, raises ``TimeoutError`` if PicoManager doesn't respond
-    within the proxy timeout, and ``RuntimeError`` if the firmware
-    reports a failure. All three cases are operator-actionable here —
-    print a one-line summary and let the caller decide whether to keep
-    going.
+    within the proxy timeout, and ``RuntimeError`` if the firmware or
+    manager reports a failure (e.g. an older firmware without the
+    command). All three are operator-actionable here.
     """
     try:
-        result = proxy.send_command("switch", state=state)
+        result = proxy.send_command(action, **kwargs)
     except (TimeoutError, RuntimeError) as exc:
-        print(f"  !! switch to {state} failed: {type(exc).__name__}: {exc}")
+        print(f"  !! {what} failed: {type(exc).__name__}: {exc}")
         return False
     if result is None:
-        print(f"  !! switch to {state} failed: rfswitch unavailable")
+        print(f"  !! {what} failed: {proxy.name} unavailable")
         return False
     return True
 
 
+def _confirm(snapshot, label, reader, expected):
+    seen = reader(snapshot)
+    if seen == expected:
+        print(f"   metadata confirms {label}={seen}")
+    else:
+        print(f"   metadata shows {label}={seen!r} (expected {expected})")
+
+
 def _do_switch(proxy, snapshot, state, *, settle_s=0.4):
     print(f"-> switching to {state}")
-    if not _switch(proxy, state):
+    if not _send(proxy, f"switch to {state}", "switch", state=state):
         return
     # Give PicoManager a tick to publish the new sw_state_name.
     time.sleep(settle_s)
-    seen = _read_current_state(snapshot)
-    if seen == state:
-        print(f"   metadata confirms sw_state_name={seen}")
-    else:
-        print(f"   metadata shows sw_state_name={seen!r} (expected {state})")
+    _confirm(snapshot, "sw_state_name", _read_current_state, state)
 
 
 def _do_set_term(pot_proxy, snapshot, term, *, settle_s=0.4):
     print(f"-> SP1 termination {term}")
-    try:
-        result = pot_proxy.send_command("set_sp1_termination", state=term)
-    except (TimeoutError, RuntimeError) as exc:
-        print(
-            f"  !! SP1 termination {term} failed: {type(exc).__name__}: {exc}"
-        )
-        return
-    if result is None:
-        print("  !! SP1 termination failed: potmon unavailable")
+    if not _send(
+        pot_proxy,
+        f"SP1 termination {term}",
+        "set_sp1_termination",
+        state=term,
+    ):
         return
     time.sleep(settle_s)
-    seen = _read_sp1_term(snapshot)
-    if seen == term:
-        print(f"   metadata confirms sp1_term_name={seen}")
-    else:
-        print(f"   metadata shows sp1_term_name={seen!r} (expected {term})")
+    _confirm(snapshot, "sp1_term_name", _read_sp1_term, term)
 
 
 def _do_set_ext(proxy, snapshot, state, *, settle_s=0.4):
     print(f"-> external noise source {state}")
-    try:
-        result = proxy.send_command("set_ext_noise", state=state)
-    except (TimeoutError, RuntimeError) as exc:
-        print(
-            f"  !! external noise {state} failed: {type(exc).__name__}: {exc}"
-        )
-        return
-    if result is None:
-        print("  !! external noise failed: rfswitch unavailable")
+    if not _send(
+        proxy, f"external noise {state}", "set_ext_noise", state=state
+    ):
         return
     time.sleep(settle_s)
-    seen = _read_ext_noise(snapshot)
-    if seen == state:
-        print(f"   metadata confirms ext_ns_name={seen}")
-    else:
-        print(f"   metadata shows ext_ns_name={seen!r} (expected {state})")
+    _confirm(snapshot, "ext_ns_name", _read_ext_noise, state)
+
+
+def _do_mode(proxy, pot_proxy, snapshot, mode, *, settle_s=0.4):
+    """Drive one observing mode: path, then SP1 termination, then the
+    external noise source — the same three commands, in the same order,
+    as ``PandaClient._apply_obs_mode`` with ``use_ext_noise`` on."""
+    path, term, ext = OBS_MODES[mode]
+    print(f"=> mode {mode}: {path}, SP1 {term}, external noise {ext}")
+    _do_switch(proxy, snapshot, path, settle_s=settle_s)
+    _do_set_term(pot_proxy, snapshot, term, settle_s=settle_s)
+    _do_set_ext(proxy, snapshot, ext, settle_s=settle_s)
 
 
 def _cycle(proxy, snapshot, dwell_s):
-    for state in STATES:
+    for state in PATHS:
         _do_switch(proxy, snapshot, state)
         time.sleep(dwell_s)
 
@@ -155,11 +194,10 @@ def _cycle(proxy, snapshot, dwell_s):
 def _repl(proxy, pot_proxy, snapshot, cycle_dwell_s):
     while True:
         _print_menu()
-        current = _read_current_state(snapshot)
         print(
-            f"Current sw_state_name: {current!r}  "
-            f"sp1_term: {_read_sp1_term(snapshot)!r}  "
-            f"ext_noise: {_read_ext_noise(snapshot)!r}"
+            f"Current: sw_state_name={_read_current_state(snapshot)!r}  "
+            f"sp1_term={_read_sp1_term(snapshot)!r}  "
+            f"ext_noise={_read_ext_noise(snapshot)!r}"
         )
         try:
             choice = input("Select> ").strip().lower()
@@ -173,32 +211,34 @@ def _repl(proxy, pot_proxy, snapshot, cycle_dwell_s):
         if choice == "c":
             _cycle(proxy, snapshot, cycle_dwell_s)
             continue
-        if choice == "s":
-            _do_set_term(pot_proxy, snapshot, "SHORT")
+        if choice in ("s", "o"):
+            term = "SHORT" if choice == "s" else "OPEN"
+            _do_set_term(pot_proxy, snapshot, term)
             continue
-        if choice == "o":
-            _do_set_term(pot_proxy, snapshot, "OPEN")
-            continue
-        if choice == "n":
-            _do_set_ext(proxy, snapshot, "ON")
-            continue
-        if choice == "f":
-            _do_set_ext(proxy, snapshot, "OFF")
+        if choice in ("n", "f"):
+            _do_set_ext(proxy, snapshot, "ON" if choice == "n" else "OFF")
             continue
         try:
             idx = int(choice)
         except ValueError:
             print(f"  ?? unrecognized input: {choice!r}")
             continue
-        if not 0 <= idx < len(STATES):
+        if not 0 <= idx < len(ENTRIES):
             print(f"  ?? index {idx} out of range")
             continue
-        _do_switch(proxy, snapshot, STATES[idx])
+        kind, name = ENTRIES[idx]
+        if kind == "path":
+            _do_switch(proxy, snapshot, name)
+        else:
+            _do_mode(proxy, pot_proxy, snapshot, name)
 
 
 def _parse_args():
     parser = ArgumentParser(
-        description="Interactive RF switch bring-up: drive each state by hand."
+        description=(
+            "Interactive RF switch bring-up: drive each switch path, "
+            "observing mode and control line by hand."
+        )
     )
     parser.add_argument(
         "--dummy",
@@ -210,7 +250,7 @@ def _parse_args():
         "--cycle-dwell",
         type=float,
         default=2.0,
-        help="Seconds to dwell at each state in cycle (c) mode.",
+        help="Seconds to dwell at each path in cycle (c) mode.",
     )
     return parser.parse_args()
 
@@ -225,8 +265,7 @@ def main():
         require_pico(proxy)
         # potmon is a soft dependency: rfswitch bring-up must keep
         # working with the potmon pico down. Not require_pico'd — the
-        # s/o termination keys surface unavailability at use time via
-        # _do_set_term's send_command(...) is None check.
+        # SP1 commands surface unavailability at use time.
         pot_proxy = PicoProxy("potmon", transport, source="rfswitch_manual")
         snapshot = MetadataSnapshotReader(transport)
         try:
