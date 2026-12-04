@@ -861,7 +861,15 @@ class PandaClient:
                 "switching commands."
             )
             return
-        elif any(k not in self._valid_modes() for k in schedule):
+        windows = self._vna_window_modes()
+        if self._vna_enabled and not set(windows) & set(schedule):
+            self._warn_with_status(
+                f"No VNA window mode ({windows}) is in the switch "
+                "schedule: vna_loop can only measure while one of them "
+                "is dwelling, so VNA sweeps may starve. Set "
+                "vna_window_modes to a scheduled mode."
+            )
+        if any(k not in self._valid_modes() for k in schedule):
             ext = sorted(set(schedule) & EXT_NS_MODES)
             if ext and not self._ext_noise_enabled:
                 self._warn_with_status(
@@ -894,10 +902,10 @@ class PandaClient:
             active_schedule[mode] = wait_time
         while not self.stop_client.is_set():
             for mode, wait_time in active_schedule.items():
-                # RFANT (sky) releases the switch lock during the wait
-                # so an S11 measurement can interrupt; other modes
-                # (load, noise) hold the lock for the full wait.
-                hold_lock_during_wait = mode != "RFANT"
+                # VNA window modes (default RFANT, the sky) release the
+                # switch lock during the wait so an S11 measurement can
+                # interrupt; other modes hold the lock for the full wait.
+                hold_lock_during_wait = mode not in windows
                 with self.coord.switch_section():
                     self.logger.info(f"Switching to {mode} measurements")
                     if not self._apply_obs_mode(mode):
@@ -906,6 +914,33 @@ class PandaClient:
                         return
                 if not hold_lock_during_wait and self._wait_or_stop(wait_time):
                     return
+
+    def _vna_window_modes(self):
+        """Schedule modes during whose dwell vna_loop may take the switch.
+
+        ``vna_window_modes`` in the config (default ``["RFANT"]``).
+        Only modes that leave both control lines at their failsafe
+        level (SP1 SHORT, external noise OFF) are allowed: a VNA cycle
+        ends with both lines at failsafe and restores only the switch
+        path, so interrupting any other mode would leave its dwell with
+        the wrong line state. Others are dropped with a warning.
+        """
+        raw = self.cfg.get("vna_window_modes") or ["RFANT"]
+        windows = []
+        for mode in raw:
+            spec = OBS_MODES.get(mode)
+            if spec is None or spec[1:] != (SP1_TERM_SHORT, EXT_NS_OFF):
+                self._warn_with_status(
+                    f"vna_window_modes: {mode!r} is not a mode with SP1 "
+                    "SHORT and the external noise source OFF; ignored."
+                )
+                continue
+            windows.append(mode)
+        return windows
+
+    def _vna_modes(self):
+        """VNA bundles to run each vna_loop cycle (``vna_modes``)."""
+        return list(self.cfg.get("vna_modes") or ["ant", "rec"])
 
     def _wait_or_stop(self, wait_time):
         """Sleep for ``wait_time`` or until ``stop_client`` fires.
@@ -1109,7 +1144,7 @@ class PandaClient:
                             prev_mode = "RFANT"
                         target_mode = prev_mode
                         try:
-                            for mode in ["ant", "rec"]:
+                            for mode in self._vna_modes():
                                 self.logger.info(
                                     f"Measuring S11 of {mode} with VNA"
                                 )

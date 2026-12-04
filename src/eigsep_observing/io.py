@@ -668,7 +668,11 @@ def write_s11_file(
         date = datetime.datetime.now(datetime.timezone.utc).strftime(
             "%Y%m%d_%H%M%SZ"
         )
-        mode = "ant" if "ant" in data else "rec"
+        # Name by the bundle's mode (ants11_ / recs11_ / yfactors11_);
+        # fall back to the data keys for headers without a mode.
+        mode = (header or {}).get("mode") or (
+            "ant" if "ant" in data else "rec"
+        )
         file_path = Path(save_dir) / f"{mode}s11_{date}.h5"
         # Disambiguate same-second collisions on auto-generated
         # names. Mirrors the corr-file disambiguation in
@@ -1209,6 +1213,11 @@ VNA_S11_CAL_KEYS = frozenset({"cal:VNAO", "cal:VNAS", "cal:VNAL"})
 VNA_S11_MODE_DATA_KEYS = {
     "ant": frozenset({"ant", "load", "noise", "amb", "sp1_short", "sp1_open"}),
     "rec": frozenset({"rec"}),
+    # Y-factor bench bundle: only the four y-factor states — the
+    # on-board noise diode on (``noise``, VNANON) and off (``load``,
+    # VNANOFF), same keys as the ant bundle, and Spare 2 (VNASP2) with
+    # the external noise source off (``ext_off``) and on (``ext_on``).
+    "yfactor": frozenset({"noise", "load", "ext_off", "ext_on"}),
 }
 
 # Optional DUT keys, allowed only as a complete group: present when the
@@ -1219,6 +1228,7 @@ VNA_S11_MODE_DATA_KEYS = {
 VNA_S11_MODE_OPTIONAL_KEYS = {
     "ant": frozenset({"ext_off", "ext_on"}),
     "rec": frozenset(),
+    "yfactor": frozenset(),
 }
 
 

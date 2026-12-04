@@ -3454,3 +3454,78 @@ def test_switch_loop_refuses_ext_schedule_without_flag(
 def test_set_ext_noise_raises_on_invalid_name(ext_client):
     with pytest.raises(ValueError, match="Invalid external noise"):
         ext_client._set_ext_noise("on")
+
+
+def test_vna_window_modes_default_and_filter(transport, dummy_cfg, caplog):
+    """Default window is RFANT; configured windows keep only modes that
+    leave SP1 SHORT and the external source OFF."""
+    c = DummyPandaClient(transport, cfg=dummy_cfg)
+    try:
+        assert c._vna_window_modes() == ["RFANT"]
+        c.cfg = {
+            **dummy_cfg,
+            "use_ext_noise": True,
+            "vna_window_modes": ["RFNOFF", "RFEXTNON", "RFSP1_OPEN", "BOGUS"],
+        }
+        with caplog.at_level(logging.WARNING):
+            assert c._vna_window_modes() == ["RFNOFF"]
+        assert "'RFEXTNON'" in caplog.text and "'BOGUS'" in caplog.text
+    finally:
+        c.stop()
+
+
+def test_vna_modes_from_config(transport, dummy_cfg):
+    c = DummyPandaClient(transport, cfg=dummy_cfg)
+    try:
+        assert c._vna_modes() == ["ant", "rec"]
+        c.cfg = {**dummy_cfg, "vna_modes": ["yfactor"]}
+        assert c._vna_modes() == ["yfactor"]
+    finally:
+        c.stop()
+
+
+def test_vna_loop_runs_configured_modes(transport, dummy_cfg):
+    cfg = {
+        **dummy_cfg,
+        "use_vna": True,
+        "use_ext_noise": True,
+        "vna_interval": 60,
+        "vna_modes": ["yfactor"],
+    }
+    client = DummyPandaClient(transport, cfg=cfg)
+    measured = []
+
+    def fake_measure(mode):
+        measured.append(mode)
+        client.stop_client.set()
+
+    try:
+        with patch.object(client, "measure_s11", side_effect=fake_measure):
+            client.vna_loop()
+        assert measured == ["yfactor"]
+    finally:
+        client.stop()
+
+
+def test_yfactor_config_observes_only_yfactor_states():
+    """The shipped y-factor config schedules only the four y-factor
+    states, runs only the yfactor VNA bundle with a valid window, and
+    leaves tempctrl off."""
+    import yaml
+    from eigsep_observing.client import OBS_MODES, EXT_NS_OFF, SP1_TERM_SHORT
+    from eigsep_observing.utils import get_config_path
+
+    with open(get_config_path("obs_config_yfactor.yaml")) as f:
+        cfg = yaml.safe_load(f)
+    assert list(cfg["switch_schedule"]) == [
+        "RFNON",
+        "RFNOFF",
+        "RFEXTNON",
+        "RFEXTNOFF",
+    ]
+    assert cfg["vna_modes"] == ["yfactor"]
+    for m in cfg["vna_window_modes"]:
+        assert m in cfg["switch_schedule"]
+        assert OBS_MODES[m][1:] == (SP1_TERM_SHORT, EXT_NS_OFF)
+    assert cfg["use_ext_noise"] is True
+    assert cfg["use_tempctrl"] is False

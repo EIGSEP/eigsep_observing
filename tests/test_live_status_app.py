@@ -2694,3 +2694,33 @@ def test_corr_route_omits_linear_range_when_not_configured(client):
     data = client.get("/api/corr").get_json()["data"]
     assert "linear_min" not in data
     assert "linear_max" not in data
+
+
+def test_vna_drain_skips_yfactor_bundle_quietly(agg_primed, caplog):
+    """A y-factor bench bundle is in-contract: no ERROR, and neither the
+    ant nor the rec slot is touched."""
+    panda = agg_primed.transport_panda
+    arr = np.full(_VNA_NFREQ, 0.3 + 0.0j, dtype=complex)
+    data = {
+        "noise": arr,
+        "load": arr,
+        "ext_off": arr,
+        "ext_on": arr,
+        "cal:VNAO": np.ones(_VNA_NFREQ, dtype=complex),
+        "cal:VNAS": -np.ones(_VNA_NFREQ, dtype=complex),
+        "cal:VNAL": np.zeros(_VNA_NFREQ, dtype=complex),
+    }
+    header = {
+        "mode": "yfactor",
+        "freqs": np.linspace(50e6, 250e6, _VNA_NFREQ).tolist(),
+        "metadata_snapshot_unix": time.time(),
+    }
+    VnaWriter(panda).add(data, header=header)
+    _rewind(panda, ["stream:vna"])
+    with caplog.at_level(
+        "ERROR", logger="eigsep_observing.live_status.aggregator"
+    ):
+        agg_primed._vna_tick()
+    assert agg_primed.state.last_vna_ant is None
+    assert agg_primed.state.last_vna_rec is None
+    assert not any(r.levelname == "ERROR" for r in caplog.records)

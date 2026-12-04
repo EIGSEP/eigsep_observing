@@ -1,21 +1,20 @@
 # Y-factor bench config: the on-board noise diode (RFNON / RFNOFF) against
 # an external noise source on the rfswitch Spare 2 port (RFEXTNON /
-# RFEXTNOFF), with the same receiver chain. Derived from
-# obs_config_switch_bench.yaml (same bench hardware); the hot load is not
-# exercised (heater off).
+# RFEXTNOFF), with the same receiver chain. Only those four states are
+# observed and only their reflections are measured (VNA "yfactor"
+# bundle). Derived from obs_config_switch_bench.yaml (same bench).
 # Use with: eigsep-panda --cfg_file <path to this file>
 #
-# Picos (three, all owned by pico-manager.service; DIP code = app_id):
-#   tempctrl (app_id 1, DIP 001): thermistors only here (heater off)
-#       -> tempctrl_load, tempctrl_lna1/2
+# Picos (owned by pico-manager.service; DIP code = app_id):
 #   potmon   (app_id 2, DIP 010): SP1 open/short cable switch on GP27
-#       (held SHORT here)
+#       (held SHORT here; not otherwise used)
 #   rfswitch (app_id 5, DIP 101): switch matrix + 3 board thermistors,
 #       and the EXTERNAL NOISE SOURCE control line on GP16 (LOW = OFF,
 #       the failsafe; HIGH = ON) -> rfswitch (state per integration),
 #       rfswitch_therm, ext_noise (ext_ns_name per integration).
 #       Needs the y-factor branch of pico-firmware (firmware + picohost).
-# Run scripts/pico_preflight.py first to confirm all three report, and
+# The tempctrl pico is not used (use_tempctrl: false).
+# Run scripts/pico_preflight.py first to confirm the picos report, and
 # test the line by hand with scripts/rfswitch_manual.py (keys n / f).
 #
 # EXTERNAL SOURCE CONTROL: GP16 is a 3.3 V logic output. If the source's
@@ -36,7 +35,7 @@ corr_ntimes: 240
 # on each transition, and eigsep-panda turns it OFF at startup.
 use_ext_noise: true
 
-# switches. Visited in this order every cycle; 10 s per state, a 50 s
+# switches. Visited in this order every cycle; 10 s per state, a 40 s
 # cycle. 10 s ~ 9 integrations at corr_acc_len 2**28 (~37 at 2**26),
 # minus the ~0.5 s rfswitch transition window flagged after each
 # change; the external source's own on/off settling is NOT flagged —
@@ -45,14 +44,8 @@ use_ext_noise: true
 #   RFNON / RFNOFF       : LNA on the on-board noise diode, on / off
 #   RFEXTNON / RFEXTNOFF : LNA on Spare 2 (external source), source on /
 #                          off via the rfswitch pico's control line
-#   RFANT                : ambient 50 ohm reference on the Feed port. Also
-#                          the only mode that releases the switch lock
-#                          during its dwell, so it is where vna_loop
-#                          interleaves its sweeps — keep it in the schedule
-#                          while use_vna is true.
 use_switches: true
 switch_schedule:  # seconds per measurement
-  RFANT: 10
   RFNON: 10
   RFNOFF: 10
   RFEXTNON: 10
@@ -62,8 +55,8 @@ switch_schedule:  # seconds per measurement
 # Purely descriptive — no code reads it. It rides into every corr and
 # VNA file header via the obs_config embed. Update on every rewire.
 switch_connections:
-  ANT: "50 ohm ambient load on the Feed port (ambient reference); thermistor on tempctrl_lna1"  # operator: record the part
-  AMB: "hot-load assembly, heater off (not in this schedule)"  # operator: update if changed
+  ANT: "50 ohm load on the Feed port (not in this schedule)"  # operator: update if changed
+  AMB: "hot-load assembly, unpowered (not in this schedule)"  # operator: update if changed
   SP1: "SP1 long coax cable -> termination switch (not in this schedule; held SHORT)"  # operator: update if changed
   SP2: "EXTERNAL NOISE SOURCE, control line on rfswitch pico GP16 (HIGH = ON)"  # operator: record source model, cable/adapter + length
   common_LNA: "switch LNA-side common port (plane P) -> LNA 14 (first stage)"  # operator: record cable/adapter type + length
@@ -88,20 +81,25 @@ bench_setup:
     temp_therm0: "GP26: internal VNA calibration load"
     temp_therm1: "GP27: common/crossbar switch"
     temp_therm2: "GP28: noise diode"
-  thermistors: null  # operator: tempctrl thermistor parts, locations and fixed resistors for this run
   first_lna_is_field_unit: "unknown: no record of which LNAs flew"
   lna_serials: "LNA 14 / LNA 3 / LNA 10 (lab labels)"
   switch_board_serial: null  # operator: switch board serial
   lna_supply_V: null  # operator: supply voltages are NOT auto-logged
 
-# vna. vna_loop runs one ant + one rec bundle on startup and then every
-# vna_interval: internal VNAO/S/L standards plus
-#   ant mode: VNAANT, VNANOFF ("load"), VNANON ("noise" = on-board diode
-#             on), VNAAMB, VNASP1 short + open, and — because
-#             use_ext_noise is on — VNASP2 with the external source OFF
-#             ("ext_off") then ON ("ext_on"), restored OFF afterwards
-#   rec mode: VNARF (Gamma_rec through the switch)
+# vna. vna_loop runs the bundles in vna_modes on startup and then every
+# vna_interval. The "yfactor" bundle measures only the four y-factor
+# states, plus the internal VNAO/S/L standards:
+#   VNANON  -> "noise"   (on-board diode on)
+#   VNANOFF -> "load"    (on-board diode off)
+#   VNASP2  -> "ext_off" (external source off), then "ext_on" (on, after
+#              a 0.5 s settle); the source is restored OFF afterwards
+# Files: yfactors11_<UTC>.h5. The VNA can only take the switch during a
+# vna_window_modes dwell; RFNOFF is used here (a window mode must leave
+# SP1 SHORT and the external source OFF, as a VNA cycle ends with both
+# there and restores only the switch path).
 use_vna: true
+vna_modes: [yfactor]
+vna_window_modes: [RFNOFF]
 vna_interval: 1200  # seconds between VNA measurements
 vna_ip: "127.0.0.1"
 vna_port: 5025
@@ -114,6 +112,7 @@ vna_settings:
   power_dBm:
     ant: 0.0
     rec: -40.0
+    yfactor: 0.0
 
 # motor — not on the bench
 use_motor: false
@@ -145,16 +144,11 @@ calibration:
   noise_source_atten_db: 30.0
   t_ns_stream: rfswitch_therm
   t_ns_field: temp_therm2  # GP28 = noise-diode thermistor (bench and field boards)
-  t_amb_stream: tempctrl_lna1  # ambient 50 ohm reference load
+  t_amb_stream: tempctrl_load
   t_amb_field: T_now
 
-# tempctrl — thermistors only: the heater stays off for the whole test.
-use_tempctrl: true
+# tempctrl — not used in this test.
+use_tempctrl: false
 tempctrl_interval: 60
 tempctrl_settings:
   watchdog_timeout_ms: 0
-  LOAD:
-    installed: true
-    enable: false
-    target_C: 47.0
-    hysteresis_C: 0.5

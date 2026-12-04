@@ -1319,6 +1319,10 @@ class LiveStatusAggregator:
         # producer bug or a stream cross-talk; log loudly and drop the
         # entry rather than caching it under a guessed slot.
         mode = (header or {}).get("mode")
+        if mode == "yfactor":
+            # Valid y-factor bench bundle; the dashboard has no pane for
+            # it (it is written to file by the observer as usual).
+            return
         if mode not in ("ant", "rec"):
             logger.error(
                 "VNA payload arrived with unexpected mode=%r; "

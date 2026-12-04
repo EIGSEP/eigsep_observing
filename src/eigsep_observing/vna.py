@@ -330,6 +330,33 @@ def _stamp_provenance(header, transport, cfg):
     header["imu_calibration_upload_unix"] = imu_calibration.upload_unix(cal)
 
 
+def _measure_ext_pair(vna, ext_noise_fn, s11, logger):
+    """Measure Spare 2 (VNASP2, the external noise source) with the
+    source OFF (``ext_off``) then ON (``ext_on``), and restore it OFF.
+
+    The restore is best-effort, like the SP1 termination restore: it
+    must not mask a measurement error, and every observing-mode
+    transition re-asserts OFF anyway.
+    """
+    try:
+        logger.info("Measuring Spare-2 S11, external noise OFF")
+        ext_noise_fn("OFF")
+        s11["ext_off"] = vna.measure_dut("VNASP2")
+        logger.info("Measuring Spare-2 S11, external noise ON")
+        ext_noise_fn("ON")
+        time.sleep(EXT_NOISE_SETTLE_S)
+        # Same rfswitch path — only the source state moved.
+        s11["ext_on"] = vna.measure_S11()
+    finally:
+        try:
+            ext_noise_fn("OFF")
+        except Exception as exc:
+            logger.warning(
+                f"Failed to restore external noise source to OFF: "
+                f"{type(exc).__name__}: {exc}"
+            )
+
+
 def measure_s11(
     vna,
     mode,
@@ -419,10 +446,11 @@ def measure_s11(
     Raises
     ------
     ValueError
-        If ``mode`` is not ``"ant"`` or ``"rec"``.
+        If ``mode`` is not ``"ant"``, ``"rec"`` or ``"yfactor"``.
     RuntimeError
-        If ``vna`` is ``None``, or if ``mode="ant"`` and
-        ``sp1_term_fn`` is ``None``.
+        If ``vna`` is ``None``, if ``mode="ant"`` and ``sp1_term_fn``
+        is ``None``, or if ``mode="yfactor"`` and ``ext_noise_fn`` is
+        ``None``.
 
     Notes
     -----
@@ -431,8 +459,10 @@ def measure_s11(
     a producer-side contract drift never blocks data flow. cmt_vna
     handles all RF switching internally via its ``switch_fn``.
     """
-    if mode not in ("ant", "rec"):
-        raise ValueError(f"Unknown VNA mode: {mode}. Must be 'ant' or 'rec'.")
+    if mode not in ("ant", "rec", "yfactor"):
+        raise ValueError(
+            f"Unknown VNA mode: {mode}. Must be 'ant', 'rec' or 'yfactor'."
+        )
     if vna is None:
         raise RuntimeError(
             "VNA not initialized. Open a VNA session first "
@@ -440,7 +470,16 @@ def measure_s11(
             "build_vna_subsystem)."
         )
 
-    vna.power_dBm = cfg["vna_settings"]["power_dBm"][mode]
+    power = cfg["vna_settings"]["power_dBm"]
+    # The y-factor bundle measures the same ports as ant mode (noise
+    # source, spare port), so it defaults to the ant power.
+    vna.power_dBm = power[mode] if mode in power else power["ant"]
+    if mode == "yfactor" and ext_noise_fn is None:
+        raise RuntimeError(
+            "measure_s11(mode='yfactor') requires ext_noise_fn to drive "
+            "the external noise source (PandaClient passes "
+            "_set_ext_noise when use_ext_noise is enabled)."
+        )
     osl_s11 = vna.measure_OSL()
     if mode == "ant":
         if sp1_term_fn is None:
@@ -474,24 +513,17 @@ def measure_s11(
                     f"{type(exc).__name__}: {exc}"
                 )
         if ext_noise_fn is not None:
-            try:
-                logger.info("Measuring Spare-2 S11, external noise OFF")
-                ext_noise_fn("OFF")
-                s11["ext_off"] = vna.measure_dut("VNASP2")
-                logger.info("Measuring Spare-2 S11, external noise ON")
-                ext_noise_fn("ON")
-                time.sleep(EXT_NOISE_SETTLE_S)
-                # Same rfswitch path — only the source state moved.
-                s11["ext_on"] = vna.measure_S11()
-            finally:
-                # Best-effort failsafe restore, as for SP1 above.
-                try:
-                    ext_noise_fn("OFF")
-                except Exception as exc:
-                    logger.warning(
-                        f"Failed to restore external noise source to OFF: "
-                        f"{type(exc).__name__}: {exc}"
-                    )
+            _measure_ext_pair(vna, ext_noise_fn, s11, logger)
+    elif mode == "yfactor":
+        # Only the four y-factor states: the on-board noise diode on /
+        # off (same keys as ant mode's) and Spare 2 with the external
+        # noise source off / on.
+        logger.info("Measuring on-board noise source S11, ON then OFF")
+        s11 = {
+            "noise": vna.measure_dut("VNANON"),
+            "load": vna.measure_dut("VNANOFF"),
+        }
+        _measure_ext_pair(vna, ext_noise_fn, s11, logger)
     else:  # mode is rec
         logger.info("Measuring receiver S11")
         s11 = vna.measure_rec()

@@ -3831,3 +3831,23 @@ def test_linear_range_bounds_hdf5_round_trip(tmp_path):
     assert read_min.dtype == np.float64
     np.testing.assert_array_equal(read_min, linear_min)
     np.testing.assert_array_equal(read_max, linear_max)
+
+
+def test_write_s11_file_names_by_header_mode():
+    """The auto filename uses the header's mode, so yfactor bundles
+    land in yfactors11_*.h5 rather than being misnamed rec."""
+    from eigsep_observing.io import VNA_S11_CAL_KEYS, VNA_S11_MODE_DATA_KEYS
+
+    n = S11_HEADER["npoints"]
+    arr = np.zeros(n, dtype=complex)
+    data = {k: arr for k in VNA_S11_MODE_DATA_KEYS["yfactor"]}
+    cal = {k: arr for k in VNA_S11_CAL_KEYS}
+    with tempfile.TemporaryDirectory() as tmpdir:
+        io.write_s11_file(
+            data,
+            {**S11_HEADER, "mode": "yfactor"},
+            cal_data=cal,
+            fname=None,
+            save_dir=tmpdir,
+        )
+        assert len(list(Path(tmpdir).glob("yfactors11_*.h5"))) == 1

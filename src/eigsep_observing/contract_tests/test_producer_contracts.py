@@ -449,6 +449,9 @@ def test_measure_s11_publishes_conforming_payload(mode, tmp_path):
     with open(cfg_path) as f:
         cfg = yaml.safe_load(f)
     cfg["use_vna"] = True
+    # The yfactor bundle sweeps Spare 2 with the external source off/on,
+    # which needs the control line enabled.
+    cfg["use_ext_noise"] = mode == "yfactor"
     transport = DummyTransport()
     client = DummyPandaClient(transport, cfg=cfg)
     try:

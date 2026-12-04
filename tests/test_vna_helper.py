@@ -715,3 +715,45 @@ def test_measure_dut_helper_requires_initialized_vna(transport, dummy_cfg):
             transport=transport,
             metadata_snapshot=snap,
         )
+
+
+def test_measure_s11_yfactor_bundle(transport, dummy_cfg):
+    """yfactor mode measures only the four y-factor states: VNANON,
+    VNANOFF, then VNASP2 with the external source OFF then ON."""
+    switched = []
+    vna = _make_vna(dummy_cfg, switch_fn=switched.append)
+    writer, snap = _make_sinks(transport)
+    ext_calls = []
+    with patch("eigsep_observing.vna.EXT_NOISE_SETTLE_S", 0):
+        s11, header, _ = measure_s11(
+            vna,
+            "yfactor",
+            cfg=dummy_cfg,
+            transport=transport,
+            vna_writer=writer,
+            metadata_snapshot=snap,
+            sp1_term_fn=lambda term: None,
+            ext_noise_fn=ext_calls.append,
+        )
+    from eigsep_observing.io import VNA_S11_CAL_KEYS, VNA_S11_MODE_DATA_KEYS
+
+    assert set(s11) == VNA_S11_MODE_DATA_KEYS["yfactor"] | VNA_S11_CAL_KEYS
+    dut = [s for s in switched if s not in ("VNAO", "VNAS", "VNAL")]
+    assert dut == ["VNANON", "VNANOFF", "VNASP2"]
+    assert ext_calls == ["OFF", "ON", "OFF"]
+    assert header["mode"] == "yfactor"
+
+
+def test_measure_s11_yfactor_requires_ext_noise_fn(transport, dummy_cfg):
+    vna = _make_vna(dummy_cfg)
+    writer, snap = _make_sinks(transport)
+    with pytest.raises(RuntimeError):
+        measure_s11(
+            vna,
+            "yfactor",
+            cfg=dummy_cfg,
+            transport=transport,
+            vna_writer=writer,
+            metadata_snapshot=snap,
+            sp1_term_fn=lambda term: None,
+        )
