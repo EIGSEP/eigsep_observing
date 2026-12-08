@@ -59,7 +59,7 @@ switch_connections:
   AMB: "hot-load assembly, unpowered (not in this schedule)"  # operator: update if changed
   SP1: "SP1 long coax cable -> termination switch (not in this schedule; held SHORT)"  # operator: update if changed
   SP2: "EXTERNAL NOISE SOURCE, control line on rfswitch pico GP16 (HIGH = ON)"  # operator: record source model, cable/adapter + length
-  common_LNA: "switch LNA-side common port (plane P) -> LNA 14 (first stage)"  # operator: record cable/adapter type + length
+  common_LNA: "switch LNA-side common port (plane P) -> LNA 7 (first stage)"  # operator: record cable/adapter type + length
   common_VNA: "switch VNA-side common port -> VNA, as in the field"
 
 # External noise source record (descriptive, embedded in file headers).
@@ -69,12 +69,14 @@ ext_noise_source:
   enr_table: null  # operator: ENR vs frequency (file or values) and its calibration date
   control: "rfswitch pico GP16, 3.3 V logic, HIGH = ON"
   control_interface: null  # operator: direct, or the driver stage (e.g. +28 V switch)
-  connection: null  # operator: cable/adapter type + length, source -> SP2
+  enr_nominal_db: 31.0
+  output_attenuator_db: 6.0  # nominal pad between source and SP2 (~25 dB ENR at SP2 before cable loss); record measured loss
+  connection: null  # operator: cable/adapter type + length, source -> 6 dB pad -> SP2
 
 # Bench hardware record, as for obs_config_switch_bench.yaml. Purely
 # descriptive, embedded in every file header. Fill in the nulls.
 bench_setup:
-  rf_chain: "plane P -> LNA 14 -> LNA 3 -> LNA 10 -> SNAP C000122 (no filters/attenuators)"
+  rf_chain: "plane P -> LNA 7 -> 6 dB attenuator -> LNA 8 -> 10 dB attenuator -> LNA 14 -> SNAP C000122"  # as of 2026-12-08, after EMI troubleshooting; operator: confirm SNAP
   # Bench board: GP26/GP27 are swapped relative to the field board
   # (field: GP26 switch, GP27 VNA cal load, GP28 noise diode).
   switch_board_thermistors:  # rfswitch_therm, thermistor i on GP(26+i)
@@ -82,7 +84,7 @@ bench_setup:
     temp_therm1: "GP27: common/crossbar switch"
     temp_therm2: "GP28: noise diode"
   first_lna_is_field_unit: "unknown: no record of which LNAs flew"
-  lna_serials: "LNA 14 / LNA 3 / LNA 10 (lab labels)"
+  lna_serials: "LNA 7 / LNA 8 / LNA 14 (lab labels)"
   switch_board_serial: null  # operator: switch board serial
   lna_supply_V: null  # operator: supply voltages are NOT auto-logged
 
